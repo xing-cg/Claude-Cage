@@ -513,7 +513,12 @@ func (s *Server) closeProjectShares() {
 	s.mu.Lock()
 	shares := s.projectShares
 	s.projectShares = nil
+	base := s.baseShare
+	s.baseShare = nil
 	s.mu.Unlock()
+	if base != nil {
+		base.close()
+	}
 	for _, share := range shares {
 		share.stop()
 	}
