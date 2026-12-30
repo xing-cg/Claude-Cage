@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -303,4 +304,76 @@ func TestDNSFlightLimitPreservesGateHealth(t *testing.T) {
 			t.Fatal("canceled lookups retained capacity")
 		}
 	})
+}
+
+func TestMaintenanceReplacementClosesBothDoHPools(t *testing.T) {
+	// Leave an idle HTTP/2 tunnel on each endpoint. Replacing the lease must
+	// close both even when the next lease allows the very same hostname.
+	endpoint := func(primary bool) (*httptest.Server, <-chan struct{}) {
+		closed := make(chan struct{}, 2)
+		s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(r.Body)
+			q := new(dns.Msg)
+			if err != nil || q.Unpack(body) != nil || r.ProtoMajor != 2 {
+				t.Error("invalid DoH request")
+				w.WriteHeader(400)
+				return
+			}
+			if primary {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			wire, _ := new(dns.Msg).SetReply(q).Pack()
+			w.Write(wire)
+		}))
+		s.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+			if state == http.StateClosed {
+				select {
+				case closed <- struct{}{}:
+				default:
+				}
+			}
+		}
+		s.EnableHTTP2 = true
+		s.StartTLS()
+		t.Cleanup(s.Close)
+		return s, closed
+	}
+	primary, first := endpoint(true)
+	backup, second := endpoint(false)
+	proxy, hits := testProxy(t)
+	cfg := DefaultConfig()
+	cfg.ProxyURL, cfg.DNSURL = proxy.URL, primary.URL
+	cfg.DNS = NewDNSOptions([]string{backup.URL}, nil, false)
+	g, err := NewEgressGate(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.EndMaintenance("")
+	begin := func() {
+		t.Helper()
+		if _, err := g.BeginMaintenance([]string{"deb.debian.org"}, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		roots := primary.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs.Clone()
+		roots.AddCert(backup.Certificate())
+		g.maintenance.resolver.client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: roots}
+	}
+	query := func(want int32) {
+		t.Helper()
+		if _, err := g.ExchangeDNS(t.Context(), new(dns.Msg).SetQuestion("deb.debian.org.", dns.TypeA)); err != nil || hits.Load() != want {
+			t.Fatalf("maintenance failover: err=%v CONNECTs=%d want %d", err, hits.Load(), want)
+		}
+	}
+	begin()
+	query(2)
+	begin()
+	for i, ch := range []<-chan struct{}{first, second} {
+		select {
+		case <-ch:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("old DoH endpoint %d still connected", i)
+		}
+	}
+	query(4)
 }
