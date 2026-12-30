@@ -368,3 +368,55 @@ func TestMaintenanceInstallersInheritNoProductIdentity(t *testing.T) {
 		t.Fatalf("installers lost the proxy:\n%s", inherited)
 	}
 }
+
+func TestMaintenanceFlushesCachedDNSFailureBeforeMirrorProbe(t *testing.T) {
+	startup := maintenanceOptions{startGuestServices: true}
+	for _, tc := range []struct {
+		name, token      string
+		opts             maintenanceOptions
+		container, flush bool
+	}{
+		{"VM startup", "", startup, false, true},
+		{"app install", "", maintenanceOptions{allowedAPTAppID: "example"}, false, false},
+		{"tools update", "", maintenanceOptions{}, false, false},
+		{"forwarded startup", "fixture", startup, false, false},
+		{"container startup", "fixture", startup, true, false},
+	} {
+		script := tc.opts.prepareScript(cage.DebianPrepareScript+"\necho install", tc.token, tc.container)
+		prefix, _, ok := strings.Cut(script, cage.DebianPrepareScript)
+		if !ok || strings.Contains(script, "resolvectl flush-caches") != tc.flush || (tc.flush && !strings.Contains(prefix, "resolvectl flush-caches")) {
+			t.Errorf("%s: unexpected resolver refresh before Debian preparation", tc.name)
+		}
+	}
+	shell, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("requires bash")
+	}
+	for _, mode := range []string{"cached", "unavailable", "failed"} {
+		t.Run(mode, func(t *testing.T) {
+			// Simulate a SERVFAIL cached before the lease. Never call host sudo.
+			stub := "mode=" + mode + "\n" + `
+cached=stale
+command() {
+  if [ "$*" = "-v resolvectl" ]; then [ "$mode" != unavailable ]; else builtin command "$@"; fi
+}
+sudo() {
+  [ "$*" = "resolvectl flush-caches" ] || exit 43
+  [ "$mode" != unavailable ] || exit 44
+  [ "$mode" != failed ] || return 1
+  cached=fresh
+}
+`
+			body := "echo continued"
+			if mode == "cached" {
+				body = "test \"$cached\" = fresh || exit 42\n" + body
+			}
+			cmd := exec.Command(shell, "-se")
+			cmd.Stdin = strings.NewReader(stub + startup.prepareScript(body, "", false))
+			out, err := cmd.CombinedOutput()
+			if err != nil || !strings.Contains(string(out), "continued") {
+				t.Fatalf("maintenance: %v: %s", err, out)
+			}
+		})
+	}
+}

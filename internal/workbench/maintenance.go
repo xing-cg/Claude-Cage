@@ -76,9 +76,10 @@ type maintenanceProxy struct {
 }
 
 type maintenanceOptions struct {
-	installHTTPSHosts []string
-	allowedAPTAppID   string
-	unreviewedPlugin  string
+	startGuestServices bool
+	installHTTPSHosts  []string
+	allowedAPTAppID    string
+	unreviewedPlugin   string
 }
 
 type syncWriter struct {
@@ -245,6 +246,18 @@ const maintenancePort = 18961
 
 // The script and one-use local credential travel on SSH stdin, never argv.
 // APT_CONFIG is passed explicitly through sudo by the owned install scripts.
+func (opts maintenanceOptions) prepareScript(script, token string, container bool) string {
+	if opts.startGuestServices && !container && token == "" {
+		// Boot-time mirror probes can cache SERVFAIL while the gate is
+		// closed. Refresh after the lease starts, before probing again.
+		script = `if command -v resolvectl >/dev/null 2>&1; then
+  sudo resolvectl flush-caches || echo 'Could not flush maintenance DNS cache' >&2
+fi
+` + script
+	}
+	return maintenanceScriptWithAPTScope(script, token, container, opts.allowedAPTAppID)
+}
+
 func maintenanceScript(script, token string, container bool) string {
 	return maintenanceScriptWithAPTScope(script, token, container, "")
 }
@@ -414,7 +427,7 @@ func StartGuestServices(ctx context.Context, configPath string, stdout, stderr i
 	if err != nil {
 		return err
 	}
-	return runMaintenanceScript(ctx, configPath, cfg, "CAGE_DISPLAY_SCALE="+scale+"\n"+themePrefix+cfg.StartScript(), maintenanceOptions{}, stdout, stderr)
+	return runMaintenanceScript(ctx, configPath, cfg, "CAGE_DISPLAY_SCALE="+scale+"\n"+themePrefix+cfg.StartScript(), maintenanceOptions{startGuestServices: true}, stdout, stderr)
 }
 
 func RunMaintenanceScript(ctx context.Context, configPath, script string, stdout, stderr io.Writer) error {
@@ -485,7 +498,7 @@ func runMaintenanceScript(ctx context.Context, configPath string, cfg cage.Confi
 				command := "sudo systemd-run --quiet --pipe --wait --collect --unit=maintenance-operation --property=User=cage --property=RuntimeMaxSec=infinity --property=KillMode=control-group --setenv=HOME=/home/cage "
 				command = cfg.GuestProfile.Linux(command) + "--working-directory=" + shellescape.Quote(guestPath(s.environmentDir())) + " /bin/bash -se"
 				cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", command)
-				cmd.Stdin = strings.NewReader(maintenanceScriptWithAPTScope(cage.DebianPrepareScript+"\n"+script, "", false, opts.allowedAPTAppID))
+				cmd.Stdin = strings.NewReader(opts.prepareScript(cage.DebianPrepareScript+"\n"+script, "", false))
 				var output failureOutput
 				cmd.Stdout = output.writer(stdout)
 				cmd.Stderr = output.writer(safeStderr)
@@ -510,7 +523,7 @@ func runMaintenanceScript(ctx context.Context, configPath string, cfg cage.Confi
 	command := "sudo systemd-run --quiet --pipe --wait --collect --unit=maintenance-operation --property=User=cage --property=RuntimeMaxSec=infinity --property=KillMode=control-group --setenv=HOME=/home/cage "
 	command = cfg.GuestProfile.Linux(command) + "--working-directory=" + shellescape.Quote(guestPath(s.environmentDir())) + " /bin/bash -se"
 	cmd := s.sshCommandWithForwarding(ctx, "-o", "ExitOnForwardFailure=yes", "-R", forward, "-T", s.sshTarget(), "--", command)
-	cmd.Stdin = strings.NewReader(maintenanceScriptWithAPTScope(cage.DebianPrepareScript+"\n"+script, proxy.token, containerenv.Configured(profile), opts.allowedAPTAppID))
+	cmd.Stdin = strings.NewReader(opts.prepareScript(cage.DebianPrepareScript+"\n"+script, proxy.token, containerenv.Configured(profile)))
 	var output failureOutput
 	cmd.Stdout = output.writer(stdout)
 	cmd.Stderr = output.writer(safeStderr)
