@@ -429,6 +429,10 @@ func (e *Egress) resolveDNS(ctx context.Context, q *dns.Msg) (reply *dns.Msg, up
 		reply, err = e.flights.lookup(ctx, dnsFlightKey{auth, string(wire)}, q.Id, func(shared context.Context) (*dns.Msg, error) {
 			return e.exchangeDNSWire(shared, 0, wire)
 		})
+		// Local admission failures are not evidence about the DoH endpoint.
+		if errors.Is(err, errDNSFlightLimit) {
+			return nil, false, err
+		}
 	} else {
 		reply, err = e.exchangeDNSWire(ctx, q.Id, wire)
 	}

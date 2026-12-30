@@ -246,3 +246,61 @@ func TestDNSGuestBothEndpointsStall(t *testing.T) {
 		t.Fatal("unbounded guest retries")
 	}
 }
+
+// Hold distinct guest lookups at the HTTP boundary, without real timeouts.
+type stalledDoH struct {
+	calls atomic.Int32
+}
+
+func (s *stalledDoH) RoundTrip(r *http.Request) (*http.Response, error) {
+	defer r.Body.Close()
+	s.calls.Add(1)
+	<-r.Context().Done()
+	return nil, r.Context().Err()
+}
+
+func TestDNSFlightLimitPreservesGateHealth(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := fixtureGate(t)
+		fixtureGrant(t, g)
+		transport := new(stalledDoH)
+		g.raw.client.Transport = transport
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		query := func(i int) *dns.Msg { return new(dns.Msg).SetQuestion(strconv.Itoa(i)+".example.", dns.TypeA) }
+		for i := range maxDNSFlights {
+			go g.ExchangeDNS(ctx, query(i))
+		}
+		synctest.Wait()
+		if n := transport.calls.Load(); n != maxDNSFlights {
+			t.Fatalf("upstream requests: %d", n)
+		}
+		// A duplicate must still join the existing flight even at capacity.
+		duplicate := make(chan error, 1)
+		go func() { _, err := g.ExchangeDNS(ctx, query(0)); duplicate <- err }()
+		synctest.Wait()
+		select {
+		case err := <-duplicate:
+			t.Fatalf("duplicate did not join: %v", err)
+		default:
+		}
+		if g.Status().DNSUnavailable {
+			t.Fatal("expected healthy gate before rejection")
+		}
+		before := g.lastDNSStart
+		if _, err := g.ExchangeDNS(ctx, query(maxDNSFlights)); err != errDNSFlightLimit {
+			t.Fatalf("expected local rejection, got %v", err)
+		}
+		if g.Status().DNSUnavailable || g.lastDNSStart != before {
+			t.Error("local rejection changed upstream health or observation time")
+		}
+		if n := transport.calls.Load(); n != maxDNSFlights {
+			t.Fatalf("overflow reached upstream: %d", n)
+		}
+		cancel()
+		synctest.Wait()
+		if len(g.raw.flights.active) != 0 {
+			t.Fatal("canceled lookups retained capacity")
+		}
+	})
+}

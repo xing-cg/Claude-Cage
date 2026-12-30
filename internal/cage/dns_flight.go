@@ -2,6 +2,7 @@ package cage
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"github.com/miekg/dns"
@@ -27,6 +28,10 @@ type dnsFlights struct {
 	active map[dnsFlightKey]*dnsFlight
 }
 
+const maxDNSFlights = 128
+
+var errDNSFlightLimit = errors.New("too many concurrent DNS queries")
+
 func (d *dnsFlights) lookup(ctx context.Context, key dnsFlightKey, id uint16, exchange func(context.Context) (*dns.Msg, error)) (*dns.Msg, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -34,6 +39,10 @@ func (d *dnsFlights) lookup(ctx context.Context, key dnsFlightKey, id uint16, ex
 	d.mu.Lock()
 	f := d.active[key]
 	if f == nil {
+		if len(d.active) >= maxDNSFlights {
+			d.mu.Unlock()
+			return nil, errDNSFlightLimit
+		}
 		if d.active == nil {
 			d.active = make(map[dnsFlightKey]*dnsFlight)
 		}
