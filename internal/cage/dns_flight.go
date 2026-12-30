@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
 
 	"github.com/miekg/dns"
 )
@@ -16,6 +17,7 @@ type dnsFlightKey struct {
 }
 
 type dnsFlight struct {
+	started time.Time // Set once on admission, never when another waiter joins.
 	done    chan struct{}
 	cancel  context.CancelFunc
 	waiters int
@@ -32,16 +34,16 @@ const maxDNSFlights = 128
 
 var errDNSFlightLimit = errors.New("too many concurrent DNS queries")
 
-func (d *dnsFlights) lookup(ctx context.Context, key dnsFlightKey, id uint16, exchange func(context.Context) (*dns.Msg, error)) (*dns.Msg, error) {
+func (d *dnsFlights) lookup(ctx context.Context, key dnsFlightKey, id uint16, exchange func(context.Context) (*dns.Msg, error)) (*dns.Msg, time.Time, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	d.mu.Lock()
 	f := d.active[key]
 	if f == nil {
 		if len(d.active) >= maxDNSFlights {
 			d.mu.Unlock()
-			return nil, errDNSFlightLimit
+			return nil, time.Time{}, errDNSFlightLimit
 		}
 		if d.active == nil {
 			d.active = make(map[dnsFlightKey]*dnsFlight)
@@ -49,7 +51,7 @@ func (d *dnsFlights) lookup(ctx context.Context, key dnsFlightKey, id uint16, ex
 		// Retain the dial authorization, but no individual waiter owns the
 		// shared deadline. The last departing waiter cancels outstanding work.
 		shared, cancel := context.WithTimeout(context.WithoutCancel(ctx), dnsGuestWindow)
-		f = &dnsFlight{done: make(chan struct{}), cancel: cancel}
+		f = &dnsFlight{started: time.Now(), done: make(chan struct{}), cancel: cancel}
 		d.active[key] = f
 		go func() {
 			defer cancel()
@@ -73,17 +75,17 @@ func (d *dnsFlights) lookup(ctx context.Context, key dnsFlightKey, id uint16, ex
 			f.cancel()
 		}
 		d.mu.Unlock()
-		return nil, ctx.Err()
+		return nil, time.Time{}, ctx.Err()
 	case <-f.done:
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, time.Time{}, err
 		}
 		if f.reply == nil {
-			return nil, f.err
+			return nil, f.started, f.err
 		}
 		// FitReply may truncate the response independently for each guest.
 		r := f.reply.Copy()
 		r.Id = id
-		return r, f.err
+		return r, f.started, f.err
 	}
 }

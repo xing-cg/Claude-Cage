@@ -392,8 +392,8 @@ func isThirdPartyTelemetryDomain(host string) bool {
 	return false
 }
 
-// Only an upstream exchange supplies evidence about the DoH transport.
-func (e *Egress) resolveDNS(ctx context.Context, q *dns.Msg) (reply *dns.Msg, upstream bool, err error) {
+// A zero start means there is no upstream observation to apply.
+func (e *Egress) resolveDNS(ctx context.Context, q *dns.Msg) (reply *dns.Msg, started time.Time, err error) {
 	for _, question := range q.Question {
 		// The initial exit policy monitors IPv4. Do not offer an unmeasured
 		// guest IPv6 route; literal IPv6 destinations are denied by Allows too.
@@ -401,20 +401,20 @@ func (e *Egress) resolveDNS(ctx context.Context, q *dns.Msg) (reply *dns.Msg, up
 			r := new(dns.Msg)
 			r.SetReply(q)
 			r.RecursionAvailable = true
-			return r, false, nil
+			return r, time.Time{}, nil
 		}
 		n := strings.ToLower(strings.TrimSuffix(question.Name, "."))
 		if n == "localhost" || strings.HasSuffix(n, ".localhost") || strings.HasSuffix(n, ".internal") || strings.HasSuffix(n, ".local") {
 			r := new(dns.Msg)
 			r.SetRcode(q, dns.RcodeNameError)
 			r.RecursionAvailable = true
-			return r, false, nil
+			return r, time.Time{}, nil
 		}
 		if e.blockThirdPartyTelemetry && isThirdPartyTelemetryDomain(n) {
 			r := new(dns.Msg)
 			r.SetRcode(q, dns.RcodeNameError)
 			r.RecursionAvailable = true
-			return r, false, nil
+			return r, time.Time{}, nil
 		}
 	}
 	// RFC 8484 section 4.1: DoH requests should carry ID 0 on the wire while
@@ -423,20 +423,16 @@ func (e *Egress) resolveDNS(ctx context.Context, q *dns.Msg) (reply *dns.Msg, up
 	reqMsg.Id = 0
 	wire, err := reqMsg.Pack()
 	if err != nil {
-		return nil, false, err
+		return nil, time.Time{}, err
 	}
 	if auth, ok := ctx.Value(nodeDNSKey{}).(nodeDNSAuthorization); ok {
-		reply, err = e.flights.lookup(ctx, dnsFlightKey{auth, string(wire)}, q.Id, func(shared context.Context) (*dns.Msg, error) {
+		return e.flights.lookup(ctx, dnsFlightKey{auth, string(wire)}, q.Id, func(shared context.Context) (*dns.Msg, error) {
 			return e.exchangeDNSWire(shared, 0, wire)
 		})
-		// Local admission failures are not evidence about the DoH endpoint.
-		if errors.Is(err, errDNSFlightLimit) {
-			return nil, false, err
-		}
-	} else {
-		reply, err = e.exchangeDNSWire(ctx, q.Id, wire)
 	}
-	return reply, true, err
+	started = time.Now()
+	reply, err = e.exchangeDNSWire(ctx, q.Id, wire)
+	return reply, started, err
 }
 
 func (e *Egress) exchangeDNSWire(ctx context.Context, id uint16, wire []byte) (*dns.Msg, error) {

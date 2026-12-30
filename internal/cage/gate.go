@@ -715,13 +715,12 @@ func (g *EgressGate) ExchangeDNS(parent context.Context, query *dns.Msg) (*dns.M
 		return g.maintenanceDNS(parent, query, queryHost)
 	}
 	defer done()
-	started := time.Now()
 	ctx = context.WithValue(ctx, nodeDNSKey{}, nodeDNSAuthorization{epoch: epoch})
-	r, upstream, err := g.raw.resolveDNS(ctx, query)
+	r, started, err := g.raw.resolveDNS(ctx, query)
 	g.mu.Lock()
 	valid := g.validLocked(epoch)
 	if queryHost != "" {
-		blocked := !upstream && r != nil && r.Rcode == dns.RcodeNameError && isThirdPartyTelemetryDomain(queryHost)
+		blocked := started.IsZero() && r != nil && r.Rcode == dns.RcodeNameError && isThirdPartyTelemetryDomain(queryHost)
 		if blocked {
 			g.state.Counters.TelemetryBlocked++
 		}
@@ -729,7 +728,7 @@ func (g *EgressGate) ExchangeDNS(parent context.Context, query *dns.Msg) (*dns.M
 	}
 	// A late timeout must not undo recovery already observed on a newer
 	// query. The fixed diagnostic probe uses a separate pool and no vote.
-	if valid && upstream && ctx.Err() == nil && started.After(g.lastDNSStart) {
+	if valid && !started.IsZero() && ctx.Err() == nil && started.After(g.lastDNSStart) {
 		g.lastDNSStart = started
 		g.state.DNSUnavailable = err != nil
 	}

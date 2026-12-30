@@ -1,6 +1,7 @@
 package cage
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"io"
@@ -114,7 +115,7 @@ func TestDNSFlightIsolationAndCancellation(t *testing.T) {
 			}
 		}
 		go func() {
-			if _, err := d.lookup(leader, key, 1, exchange); err != context.Canceled {
+			if _, _, err := d.lookup(leader, key, 1, exchange); err != context.Canceled {
 				t.Errorf("first waiter: %v", err)
 			}
 		}()
@@ -122,7 +123,7 @@ func TestDNSFlightIsolationAndCancellation(t *testing.T) {
 		answers := make(chan *dns.Msg, 2)
 		for i := range 2 {
 			go func() {
-				r, err := d.lookup(t.Context(), key, uint16(i+2), exchange)
+				r, _, err := d.lookup(t.Context(), key, uint16(i+2), exchange)
 				if err != nil {
 					t.Error(err)
 				}
@@ -140,7 +141,7 @@ func TestDNSFlightIsolationAndCancellation(t *testing.T) {
 				other.wire += "different EDNS options"
 			}
 			go func() {
-				if _, err := d.lookup(t.Context(), other, 0, exchange); err != nil {
+				if _, _, err := d.lookup(t.Context(), other, 0, exchange); err != nil {
 					t.Error(err)
 				}
 			}()
@@ -161,7 +162,7 @@ func TestDNSFlightIsolationAndCancellation(t *testing.T) {
 		if b.Question[0].Name != "guest.example." {
 			t.Error("mutable reply shared")
 		}
-		if _, err := d.lookup(t.Context(), key, 1, exchange); err != nil || calls.Load() != 5 {
+		if _, _, err := d.lookup(t.Context(), key, 1, exchange); err != nil || calls.Load() != 5 {
 			t.Error("completed result cached")
 		}
 	})
@@ -189,7 +190,7 @@ func TestDNSFlightBudgetAndCancellation(t *testing.T) {
 			t.Fatalf("last waiter cancellation: %d", canceled.Load())
 		}
 		start := time.Now()
-		_, err := d.lookup(t.Context(), dnsFlightKey{}, 0, block)
+		_, _, err := d.lookup(t.Context(), dnsFlightKey{}, 0, block)
 		if err != context.DeadlineExceeded || time.Since(start) != dnsGuestWindow {
 			t.Fatalf("deadline: %v after %v", err, time.Since(start))
 		}
@@ -376,4 +377,101 @@ func TestMaintenanceReplacementClosesBothDoHPools(t *testing.T) {
 		}
 	}
 	query(4)
+}
+
+type orderedDoH struct {
+	release chan struct{}
+	failA   bool
+	hits    atomic.Int32
+}
+
+func (s *orderedDoH) RoundTrip(r *http.Request) (*http.Response, error) {
+	s.hits.Add(1)
+	defer r.Body.Close()
+	b, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, err
+	}
+	q := new(dns.Msg)
+	if err := q.Unpack(b); err != nil {
+		return nil, err
+	}
+	a := q.Question[0].Name == "a.example."
+	if a {
+		select {
+		case <-s.release:
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		}
+	}
+	status := http.StatusOK
+	if a == s.failA {
+		status = http.StatusBadRequest
+	}
+	data, err := new(dns.Msg).SetReply(q).Pack()
+	if err != nil {
+		return nil, err
+	}
+	return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewReader(data))}, nil
+}
+
+func TestDNSFlightObservationOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		failA, cancelFirst, skipB bool
+	}{
+		{name: "late failure", failA: true},
+		{name: "late success"},
+		{name: "late failure after cancellation", failA: true, cancelFirst: true},
+		{name: "late success after cancellation", cancelFirst: true},
+		{name: "surviving waiter reports original failure", failA: true, cancelFirst: true, skipB: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g := fixtureGate(t)
+				fixtureGrant(t, g)
+				s := &orderedDoH{release: make(chan struct{}), failA: tc.failA}
+				g.raw.client.Transport = s
+				startA := func(ctx context.Context) <-chan error {
+					done := make(chan error, 1)
+					go func() { _, err := g.ExchangeDNS(ctx, new(dns.Msg).SetQuestion("a.example.", dns.TypeA)); done <- err }()
+					synctest.Wait()
+					return done
+				}
+				leader, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				wantStart, wantFailure, wantHits := time.Now(), tc.failA, int32(1)
+				first := startA(leader)
+				time.Sleep(time.Millisecond)
+				if !tc.skipB {
+					wantStart, wantFailure, wantHits = time.Now(), !tc.failA, 2
+					_, err := g.ExchangeDNS(t.Context(), new(dns.Msg).SetQuestion("b.example.", dns.TypeA))
+					if (err != nil) != wantFailure || g.Status().DNSUnavailable != wantFailure || !g.lastDNSStart.Equal(wantStart) {
+						t.Fatal("B did not establish the expected health observation")
+					}
+				}
+				time.Sleep(time.Millisecond)
+				second := startA(t.Context())
+				if tc.cancelFirst {
+					cancel()
+					if err := <-first; err != context.Canceled {
+						t.Fatalf("first waiter: %v", err)
+					}
+				}
+				close(s.release)
+				if !tc.cancelFirst && ((<-first) != nil) != tc.failA {
+					t.Fatal("unexpected leader result")
+				}
+				if err := <-second; (err != nil) != tc.failA || err == context.Canceled {
+					t.Fatalf("unexpected follower result: %v", err)
+				}
+				if s.hits.Load() != wantHits {
+					t.Fatalf("got %d upstream calls, want %d", s.hits.Load(), wantHits)
+				}
+				if got := g.Status().DNSUnavailable; got != wantFailure || !g.lastDNSStart.Equal(wantStart) {
+					t.Fatalf("DNSUnavailable=%v, want %v, start offset=%v", got, wantFailure, g.lastDNSStart.Sub(wantStart))
+				}
+			})
+		})
+	}
 }
