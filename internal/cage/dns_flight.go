@@ -39,7 +39,7 @@ func (d *dnsFlights) lookup(ctx context.Context, key dnsFlightKey, id uint16, ex
 		}
 		// Retain the dial authorization, but no individual waiter owns the
 		// shared deadline. The last departing waiter cancels outstanding work.
-		shared, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		shared, cancel := context.WithTimeout(context.WithoutCancel(ctx), dnsGuestWindow)
 		f = &dnsFlight{done: make(chan struct{}), cancel: cancel}
 		d.active[key] = f
 		go func() {

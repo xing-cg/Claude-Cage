@@ -69,9 +69,14 @@ const (
 	dnsReuseTimeout = dnsGuestWindow / 4
 )
 
-func dnsAttemptContext(parent context.Context, attempt int, failover bool) (context.Context, context.CancelFunc) {
-	if failover {
-		return context.WithTimeout(parent, dnsFailoverAttemptTimeout)
+func dnsAttemptContext(parent context.Context, attempt, remaining int) (context.Context, context.CancelFunc) {
+	if remaining > 1 {
+		// Leave each untried endpoint part of the remaining guest budget.
+		limit := dnsFailoverAttemptTimeout
+		if end, ok := parent.Deadline(); ok {
+			limit = min(limit, time.Until(end)/time.Duration(remaining))
+		}
+		return context.WithTimeout(parent, limit)
 	}
 	ctx, cancel := context.WithTimeout(parent, dnsAttemptTimeout)
 	if attempt != 0 {
@@ -488,7 +493,7 @@ func (e *Egress) exchangeDNSWire(ctx context.Context, id uint16, wire []byte) (*
 		// Each of the first len(endpoints) attempts reaches a different
 		// endpoint, so another untried endpoint follows this one.
 		failover := attempt+1 < len(endpoints)
-		attemptCtx, done := dnsAttemptContext(ctx, attempt, failover)
+		attemptCtx, done := dnsAttemptContext(ctx, attempt, len(endpoints)-attempt)
 		client := e.endpointClient(index)
 		answer, retry, reason, attemptErr := exchangeDNSOnce(attemptCtx, client, endpoints[index], id, wire)
 		if denial := proxyDenial(attemptErr); denial != nil {
@@ -497,7 +502,7 @@ func (e *Egress) exchangeDNSWire(ctx context.Context, id uint16, wire []byte) (*
 			return nil, denial
 		}
 		timedOut := retry && attemptCtx.Err() != nil && ctx.Err() == nil
-		if timedOut {
+		if timedOut || (retry && ctx.Err() == context.DeadlineExceeded && attemptErr != nil) {
 			if e.retireDNSClient(index, client) {
 				retired++
 			}

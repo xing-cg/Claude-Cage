@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/miekg/dns"
 )
@@ -165,7 +166,7 @@ func TestDNSFlightIsolationAndCancellation(t *testing.T) {
 	})
 }
 
-func TestDNSFlightLastWaiterCancellation(t *testing.T) {
+func TestDNSFlightBudgetAndCancellation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var d dnsFlights
 		var canceled atomic.Int32
@@ -186,5 +187,62 @@ func TestDNSFlightLastWaiterCancellation(t *testing.T) {
 		if canceled.Load() != 2 {
 			t.Fatalf("last waiter cancellation: %d", canceled.Load())
 		}
+		start := time.Now()
+		_, err := d.lookup(t.Context(), dnsFlightKey{}, 0, block)
+		if err != context.DeadlineExceeded || time.Since(start) != dnsGuestWindow {
+			t.Fatalf("deadline: %v after %v", err, time.Since(start))
+		}
 	})
+}
+func TestDNSGuestBothEndpointsStall(t *testing.T) {
+	var hits atomic.Int32
+	release := make(chan struct{})
+	server := func() *httptest.Server {
+		s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			io.Copy(io.Discard, r.Body)
+			hits.Add(1)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		}))
+		s.EnableHTTP2 = true
+		s.StartTLS()
+		t.Cleanup(s.Close)
+		return s
+	}
+	primary, backup := server(), server()
+	defer close(release)
+	p, _ := testProxy(t)
+	t.Cleanup(p.Close)
+	c := DefaultConfig()
+	c.ProxyURL, c.DNSURL = p.URL, primary.URL
+	c.DNS = NewDNSOptions([]string{backup.URL}, nil, false)
+	g, err := NewEgressGate(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close("test")
+	fixtureGrant(t, g)
+	pool := primary.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs.Clone()
+	pool.AddCert(backup.Certificate())
+	g.raw.client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: pool}
+	start := time.Now()
+	done := make(chan error, 32)
+	for range 32 {
+		go func() {
+			_, err := g.ExchangeDNS(t.Context(), new(dns.Msg).SetQuestion("stall.example.", dns.TypeA))
+			done <- err
+		}()
+	}
+	for range 32 {
+		if err := <-done; err == nil {
+			t.Fatal("unexpected success")
+		}
+	}
+	elapsed := time.Since(start)
+	t.Logf("32 callers: %d upstream requests in %v", hits.Load(), elapsed)
+	if elapsed > dnsGuestWindow+time.Second || hits.Load() != 2 {
+		t.Fatal("unbounded guest retries")
+	}
 }
