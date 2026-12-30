@@ -1,0 +1,190 @@
+package cage
+
+import (
+	"context"
+	"crypto/tls"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+
+	"github.com/miekg/dns"
+)
+
+// Warm both HTTP/2 sessions, then stall just the primary. A healthy backup
+// should not need another CONNECT, even under a burst of guest retries.
+func TestDNSWarmBackupSurvivesPrimaryTimeout(t *testing.T) {
+	var primaryHits, backupHits atomic.Int32
+	peers := make(chan string, 17)
+	server := func(primary bool) *httptest.Server {
+		s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			q := new(dns.Msg)
+			if r.ProtoMajor != 2 || q.Unpack(body) != nil || q.Id != 0 {
+				t.Error("expected HTTP/2 with zero DNS ID")
+				w.WriteHeader(400)
+				return
+			}
+			if primary {
+				if primaryHits.Add(1) == 1 {
+					w.WriteHeader(503)
+					return
+				}
+				<-r.Context().Done()
+				return
+			}
+			backupHits.Add(1)
+			peers <- r.RemoteAddr
+			wire, _ := new(dns.Msg).SetReply(q).Pack()
+			w.Write(wire)
+		}))
+		s.EnableHTTP2 = true
+		s.StartTLS()
+		t.Cleanup(s.Close)
+		return s
+	}
+	primary, backup := server(true), server(false)
+	p, _ := testProxy(t)
+	t.Cleanup(p.Close)
+	c := DefaultConfig()
+	c.ProxyURL, c.DNSURL = p.URL, primary.URL
+	c.DNS = NewDNSOptions([]string{backup.URL}, nil, false)
+	g, err := NewEgressGate(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close("test")
+	fixtureGrant(t, g)
+	pool := primary.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs.Clone()
+	pool.AddCert(backup.Certificate())
+	g.raw.client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: pool}
+	query := new(dns.Msg).SetQuestion("burst.example.", dns.TypeA)
+	if _, err := g.ExchangeDNS(t.Context(), query); err != nil {
+		t.Fatal(err)
+	}
+	warm := <-peers
+	g.raw.dnsAnswered(0)
+	done := make(chan bool, 16)
+	for i := range 16 {
+		go func() {
+			q := query.Copy()
+			q.Id = uint16(i + 1)
+			r, err := g.ExchangeDNS(t.Context(), q)
+			done <- err == nil && r != nil && r.Id == q.Id
+		}()
+	}
+	for range 16 {
+		if !<-done {
+			t.Error("missing or mismatched guest answer")
+		}
+	}
+	if primaryHits.Load() != 2 || backupHits.Load() != 2 {
+		t.Errorf("including warm-up: primary=%d backup=%d, want 2 each", primaryHits.Load(), backupHits.Load())
+	}
+	select {
+	case next := <-peers:
+		if next != warm {
+			t.Error("healthy backup tunnel was discarded")
+		}
+	default:
+		t.Error("backup not used")
+	}
+}
+func TestDNSFlightIsolationAndCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var d dnsFlights
+		permit, stop := context.WithCancel(t.Context())
+		defer stop()
+		key := dnsFlightKey{auth: nodeDNSAuthorization{epoch: 1, permit: permit}, wire: "query"}
+		leader, cancel := context.WithCancel(t.Context())
+		var calls atomic.Int32
+		release := make(chan struct{})
+		exchange := func(ctx context.Context) (*dns.Msg, error) {
+			calls.Add(1)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-release:
+				return new(dns.Msg).SetQuestion("guest.example.", dns.TypeA), nil
+			}
+		}
+		go func() {
+			if _, err := d.lookup(leader, key, 1, exchange); err != context.Canceled {
+				t.Errorf("first waiter: %v", err)
+			}
+		}()
+		synctest.Wait()
+		answers := make(chan *dns.Msg, 2)
+		for i := range 2 {
+			go func() {
+				r, err := d.lookup(t.Context(), key, uint16(i+2), exchange)
+				if err != nil {
+					t.Error(err)
+				}
+				answers <- r
+			}()
+		}
+		for i := range 3 {
+			other := key
+			switch i {
+			case 0:
+				other.auth.epoch++
+			case 1:
+				other.auth.permit = t.Context()
+			case 2:
+				other.wire += "different EDNS options"
+			}
+			go func() {
+				if _, err := d.lookup(t.Context(), other, 0, exchange); err != nil {
+					t.Error(err)
+				}
+			}()
+		}
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		if calls.Load() != 4 {
+			t.Fatalf("got %d upstream calls, want 4", calls.Load())
+		}
+		close(release)
+		synctest.Wait()
+		a, b := <-answers, <-answers
+		if a == nil || b == nil || a.Id == b.Id || a.Id+b.Id != 5 {
+			t.Fatal("wrong guest IDs")
+		}
+		a.Question[0].Name = "changed."
+		if b.Question[0].Name != "guest.example." {
+			t.Error("mutable reply shared")
+		}
+		if _, err := d.lookup(t.Context(), key, 1, exchange); err != nil || calls.Load() != 5 {
+			t.Error("completed result cached")
+		}
+	})
+}
+
+func TestDNSFlightLastWaiterCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var d dnsFlights
+		var canceled atomic.Int32
+		block := func(ctx context.Context) (*dns.Msg, error) {
+			<-ctx.Done()
+			if ctx.Err() == context.Canceled {
+				canceled.Add(1)
+			}
+			return nil, ctx.Err()
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		for i := range 2 {
+			go func() { d.lookup(ctx, dnsFlightKey{wire: strconv.Itoa(i)}, 0, block) }()
+		}
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		if canceled.Load() != 2 {
+			t.Fatalf("last waiter cancellation: %d", canceled.Load())
+		}
+	})
+}

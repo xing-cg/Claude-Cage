@@ -659,6 +659,9 @@ func (g *EgressGate) dialDNS(ctx context.Context, network, addr string) (net.Con
 		return nil, err
 	}
 	defer done()
+	if auth, ok := ctx.Value(nodeDNSKey{}).(nodeDNSAuthorization); ok && auth.epoch != epoch {
+		return nil, ErrGateClosed
+	}
 	c, err := g.raw.DialContext(ctx, network, addr)
 	if err != nil {
 		return nil, err
@@ -713,6 +716,7 @@ func (g *EgressGate) ExchangeDNS(parent context.Context, query *dns.Msg) (*dns.M
 	}
 	defer done()
 	started := time.Now()
+	ctx = context.WithValue(ctx, nodeDNSKey{}, nodeDNSAuthorization{epoch: epoch})
 	r, upstream, err := g.raw.resolveDNS(ctx, query)
 	g.mu.Lock()
 	valid := g.validLocked(epoch)
